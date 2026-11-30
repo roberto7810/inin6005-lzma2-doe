@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Generated experimental inputs
+datasets/
+
+# Generated compression results
+results/
+
+# Automatically downloaded dependencies
+.inin_deps/
+
+# Temporary files
+*.tmp
+*.log
+.DS_Store
+
+# IDE configuration
+.vscode/
+.idea/
