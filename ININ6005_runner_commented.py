@@ -114,6 +114,72 @@ CSV_FIELDS = [
 
 VALID_MACHINES = ("M1", "M2", "M3", "M4", "TEST")
 
+# Human-readable descriptions for the experiment's coded factor columns.
+# These labels are presentation-only; the measurement/CSV protocol is unchanged.
+FACTOR_DEFINITIONS = (
+    ("A", "Compression level", "1", "9"),
+    ("B", "Requested 7-Zip threads", "1", "4"),
+    ("C", "File byte entropy", "low (~4 bits/byte)", "high (~8 bits/byte)"),
+    ("D", "Concurrent processes", "1 (sequential)", "3 (parallel)"),
+)
+
+
+def factor_values(levels: tuple) -> tuple:
+    """Convert coded A/B/C/D levels to the physical treatment settings."""
+    A, B, C, D = levels
+    return (
+        1 if A == -1 else 9,
+        1 if B == -1 else 4,
+        "low" if C == -1 else "high",
+        1 if D == -1 else 3,
+    )
+
+
+def print_factor_legend(log=print) -> None:
+    """Explain the experiment's CSV columns before any measurements."""
+    log("Factor columns (coded -1 / +1):")
+    for code, name, low, high in FACTOR_DEFINITIONS:
+        log(f"  {code}: {name:27s} -1 = {low}; +1 = {high}")
+    log("  Y: seconds = total elapsed wall-clock compression time (one response).")
+    log("  round/order = randomized trial position; file_mib = size of EACH file.")
+    log("  dataset_id = fingerprint of the six-file manifest.")
+    log("Input columns: file name | size | measured Shannon H | SHA-256 | status.")
+    log("SHA-256 comparison is against the LOCAL manifest, not an external reference.")
+    log("Full CSV header (unchanged): " + ", ".join(CSV_FIELDS))
+
+
+def print_input_record(record: dict, log=print) -> None:
+    """Print the complete file hash and verification result to the CLI."""
+    log(
+        f"  {record['filename']:<12s} "
+        f"{record['bytes'] // BYTES_PER_MIB:>4} MiB | "
+        f"H={record['entropy']:.6f} bits/byte | "
+        f"SHA-256={record['sha256']} | {record['status']}"
+    )
+    if record['status'] != 'MATCH':
+        log(f"    expected SHA-256: {record['expected_sha256']}")
+        log(f"    actual   SHA-256: {record['sha256']}")
+
+
+def print_measurement_header(log=print) -> None:
+    """CLI table headers using the factor names, not bare coded tuples."""
+    log("Round/Order | A:level | B:threads | C:entropy | D:jobs | Y:seconds | source")
+    log("-" * 83)
+
+
+def print_measurement_row(row: dict, resumed=False, log=print) -> None:
+    """One self-explanatory terminal line for each recorded treatment."""
+    A, B, C, D = (int(row[letter]) for letter in "ABCD")
+    log(
+        f"{int(row['round']):>5}/{int(row['order']):<5} | "
+        f"{A:+d}:{row['compression']:<5} | "
+        f"{B:+d}:{row['threads']:<9} | "
+        f"{C:+d}:{row['entropy']:<9} | "
+        f"{D:+d}:{row['processes']:<5} | "
+        f"{float(row['seconds']):>9.4f} | "
+        f"{'existing' if resumed else 'new'}"
+    )
+
 
 # ============================================================================
 # 3. MEASURE FILE PROPERTIES — SHA-256, size, Shannon byte entropy
@@ -178,7 +244,7 @@ def digest(file_path: Path) -> dict:
 # ============================================================================
 
 
-def prepare(mib: int, dataset_dir: Path) -> str:
+def prepare(mib: int, dataset_dir: Path, report_file=None) -> str:
     """Create the six files (if necessary), verify them, return dataset ID.
 
     For each entropy level, generate three independently labeled files:
@@ -200,7 +266,7 @@ def prepare(mib: int, dataset_dir: Path) -> str:
         manifest = json.loads(manifest_path.read_text())
         if manifest["mib"] != mib:
             raise ValueError("Dataset size does not match the manifest")
-        return verify(dataset_dir, mib)
+        return verify(dataset_dir, mib, report_file=report_file)
 
     # Create 3 files for each of the 2 entropy levels = 6 files total.
     for entropy_level in ("low", "high"):
@@ -246,7 +312,7 @@ def prepare(mib: int, dataset_dir: Path) -> str:
     manifest = {"mib": mib, "files": files}
     manifest_path.write_text(json.dumps(manifest, indent=2))
 
-    return verify(dataset_dir, mib)
+    return verify(dataset_dir, mib, report_file=report_file)
 
 
 # ============================================================================
@@ -254,7 +320,7 @@ def prepare(mib: int, dataset_dir: Path) -> str:
 # ============================================================================
 
 
-def verify(dataset_dir: Path, mib: int) -> str:
+def verify(dataset_dir: Path, mib: int, report_file=None) -> str:
     """Reject missing/modified/wrong-size/wrong-entropy input files.
 
     Return a dataset ID: SHA-256 of a canonicalized JSON manifest.
@@ -285,7 +351,21 @@ def verify(dataset_dir: Path, mib: int) -> str:
         has_expected_size = measured["bytes"] == mib * BYTES_PER_MIB
         has_expected_entropy = abs(measured["entropy"] - target_entropy) <= 0.02
 
-        if not (has_expected_hash and has_expected_size and has_expected_entropy):
+        valid = has_expected_hash and has_expected_size and has_expected_entropy
+        if report_file is not None:
+            # No extra disk read: reuse the digest already computed by verify().
+            report_file({
+                "filename": filename,
+                "bytes": measured["bytes"],
+                "entropy": measured["entropy"],
+                "sha256": measured["sha256"],
+                "expected_sha256": recorded["sha256"],
+                "status": "MATCH" if valid else "MISMATCH",
+                "expected_bytes": mib * BYTES_PER_MIB,
+                "entropy_target": target_entropy,
+            })
+
+        if not valid:
             raise ValueError(f"Invalid input file: {filename}")
 
     # Sorting JSON keys makes the same manifest produce the same ID even if
@@ -483,6 +563,8 @@ def run(
     phase: str,
     exe_path: Optional[str] = None,
     log=print,
+    on_dataset=None,
+    on_measurement=None,
 ) -> Path:
     """Prepare data, create randomized schedule, run/resume, save CSV.
 
@@ -501,9 +583,18 @@ def run(
     # Resolve compressor before doing work; store its banner in every row.
     exe, compressor_version = executable(exe_path)
 
+    print_factor_legend(log)
+    log(f"Compressor: {compressor_version}")
     dataset_dir = ROOT / "datasets" / f"{mib}MiB"
     log("Preparing and verifying the six input files...")
-    dataset_id = prepare(mib, dataset_dir)
+
+    def report_file(record: dict) -> None:
+        print_input_record(record, log)
+        if on_dataset is not None:
+            on_dataset(record)
+
+    dataset_id = prepare(mib, dataset_dir, report_file=report_file)
+    log(f"Verified dataset ID (all six files): {dataset_id}")
 
     rounds = 1 if phase == "pilot" else 3
     result_path = ROOT / "results" / f"{machine}_{phase}_{mib}MiB.csv"
@@ -544,6 +635,17 @@ def run(
 
                 completed[key] = old_row
 
+    print_measurement_header(log)
+    # Display previously recorded measurements in the GUI, in trial order.
+    for round_number, order, _levels in treatment_plan:
+        saved = completed.get((round_number, order))
+        if saved is not None:
+            print_measurement_row(saved, resumed=True, log=log)
+            if on_measurement is not None:
+                on_measurement(saved, True)
+    if completed:
+        log(f"Resuming: {len(completed)}/{len(treatment_plan)} measurements already saved.")
+
     # Create an exclusive lock file: if it exists, another runner may still
     # be active. Do not manually delete it unless you verified none is alive.
     lock_path = result_path.with_suffix(".lock")
@@ -564,7 +666,14 @@ def run(
                     continue  # Already finished before a previous interruption.
 
                 treatment_number = (round_number - 1) * 16 + order
-                log(f"Treatment {treatment_number}/{len(treatment_plan)}: {levels}")
+                A, B, C, D = levels
+                preset, threads, entropy, jobs = factor_values(levels)
+                log(
+                    f"Treatment {treatment_number}/{len(treatment_plan)} "
+                    f"(round {round_number}, order {order}): "
+                    f"A={A:+d} (level {preset}), B={B:+d} ({threads} threads), "
+                    f"C={C:+d} ({entropy} entropy), D={D:+d} ({jobs} jobs)"
+                )
 
                 (
                     elapsed_seconds,
@@ -600,6 +709,9 @@ def run(
                 # the chance that completed rows are lost on interruption.
                 result_file.flush()
                 os.fsync(result_file.fileno())
+                print_measurement_row(row, resumed=False, log=log)
+                if on_measurement is not None:
+                    on_measurement(row, False)
                 log(f"Completed in {elapsed_seconds:.3f} seconds")
 
         log(f"Finished. Results: {result_path}")
@@ -616,10 +728,10 @@ def run(
 
 
 def gui() -> None:
-    """Display a simple form and run the benchmark in a worker thread.
+    """Graphical interface with factor definitions, hashes, and live measurements.
 
-    Tkinter is imported ONLY here. Therefore --cli works on Termux and on
-    machines without the Tk GUI package installed.
+    The worker runs the EXISTING experimental procedure. All widget updates
+    occur on the main Tk thread via a queue; measurement code is unchanged.
     """
     import queue
     import threading
@@ -627,116 +739,321 @@ def gui() -> None:
     from tkinter import filedialog, messagebox, ttk
 
     window = tk.Tk()
-    window.title("ININ 6005 — LZMA2 Experiment")
-    window.geometry("680x470")
+    window.title("ININ 6005 — 2^4 LZMA2 Experiment")
+    window.geometry("1090x730")
+    window.minsize(790, 560)
 
-    # A queue safely transfers progress messages from the worker thread to
-    # the GUI thread. Tkinter widgets must be updated on the GUI thread.
     messages = queue.Queue()
-
-    panel = ttk.Frame(window, padding=18)
+    panel = ttk.Frame(window, padding=12)
     panel.pack(fill="both", expand=True)
 
     ttk.Label(
         panel,
-        text="LZMA2 Compression Experiment",
-        font=("TkDefaultFont", 16, "bold"),
-    ).pack(anchor="w")
+        text="ININ 6005 — Four-factor LZMA2 experiment",
+        font=("TkDefaultFont", 15, "bold"),
+    ).pack(anchor="w", pady=(0, 8))
 
     machine_variable = tk.StringVar(value="M1")
     size_variable = tk.StringVar(value="16")
     exe_variable = tk.StringVar(value="")
     phase_variable = tk.StringVar(value="pilot")
+    status_variable = tk.StringVar(value="Ready. Select settings, then start.")
+    dataset_id_variable = tk.StringVar(value="Dataset ID: not verified yet")
 
-    for label_text, variable, options in (
-        ("Computer ID", machine_variable, list(VALID_MACHINES)),
-        ("Mode", phase_variable, ["pilot", "final"]),
-    ):
-        ttk.Label(panel, text=label_text).pack(anchor="w")
-        ttk.Combobox(
-            panel,
-            textvariable=variable,
-            values=options,
-            state="readonly",
-        ).pack(fill="x")
+    # Configuration always stays visible, even on a small laptop screen.
+    controls = ttk.Frame(panel)
+    controls.pack(fill="x", pady=(0, 5))
+    controls.columnconfigure(3, weight=1)
+
+    ttk.Label(controls, text="Machine ID").grid(row=0, column=0, sticky="w", padx=(0, 10))
+    ttk.Label(controls, text="Phase").grid(row=0, column=1, sticky="w", padx=(0, 10))
+    ttk.Label(controls, text="File size (MiB, each file)").grid(row=0, column=2, sticky="w", padx=(0, 10))
+    ttk.Label(controls, text="7-Zip executable (optional)").grid(row=0, column=3, sticky="w")
+
+    machine_combo = ttk.Combobox(
+        controls, textvariable=machine_variable,
+        values=VALID_MACHINES, width=12, state="readonly",
+    )
+    machine_combo.grid(row=1, column=0, sticky="ew", padx=(0, 10))
+    phase_combo = ttk.Combobox(
+        controls, textvariable=phase_variable,
+        values=("pilot", "final"), width=11, state="readonly",
+    )
+    phase_combo.grid(row=1, column=1, sticky="ew", padx=(0, 10))
+    size_entry = ttk.Entry(controls, textvariable=size_variable, width=14)
+    size_entry.grid(row=1, column=2, sticky="ew", padx=(0, 10))
+
+    exe_row = ttk.Frame(controls)
+    exe_row.grid(row=1, column=3, sticky="ew")
+    exe_row.columnconfigure(0, weight=1)
+    exe_entry = ttk.Entry(exe_row, textvariable=exe_variable)
+    exe_entry.grid(row=0, column=0, sticky="ew")
+    browse_button = ttk.Button(
+        exe_row, text="Browse",
+        command=lambda: exe_variable.set(filedialog.askopenfilename() or exe_variable.get()),
+    )
+    browse_button.grid(row=0, column=1, padx=(5, 0))
+
+    notebook = ttk.Notebook(panel)
+    notebook.pack(fill="both", expand=True, pady=(8, 6))
+
+    # -- Factor definitions tab: identifies EACH column and its actual levels.
+    factor_tab = ttk.Frame(notebook, padding=10)
+    notebook.add(factor_tab, text="Factor / column definitions")
 
     ttk.Label(
-        panel,
-        text="File size (MiB) — agree on one size before final runs",
-    ).pack(anchor="w")
-    ttk.Entry(panel, textvariable=size_variable).pack(fill="x")
+        factor_tab,
+        text="Full 2^4 factorial: 16 treatments per round; pilot = 1 round; final = 3 rounds.",
+    ).pack(anchor="w", pady=(0, 8))
+    ttk.Label(
+        factor_tab,
+        text="Coded -1/+1 are experimental levels, NOT negative physical values.",
+    ).pack(anchor="w", pady=(0, 8))
 
-    ttk.Button(
-        panel,
-        text="Select 7-Zip executable (optional)",
-        command=lambda: exe_variable.set(filedialog.askopenfilename()),
+    factor_cols = ("letter", "meaning", "low", "high")
+    factor_tree = ttk.Treeview(
+        factor_tab, columns=factor_cols, show="headings", height=5,
+        selectmode="none",
+    )
+    for key, heading, width in (
+        ("letter", "CSV column", 85),
+        ("meaning", "Factor / physical variable", 270),
+        ("low", "-1 (LOW)", 210),
+        ("high", "+1 (HIGH)", 210),
+    ):
+        factor_tree.heading(key, text=heading)
+        factor_tree.column(key, width=width, minwidth=75, stretch=(key != "letter"))
+    for factor in FACTOR_DEFINITIONS:
+        factor_tree.insert("", "end", values=factor)
+    factor_tree.pack(fill="x", pady=(0, 8))
+
+    ttk.Label(
+        factor_tab,
+        text=(
+            "Y / seconds = elapsed time to compress THREE files (one response per treatment).\n"
+            "round = repetition number; order = randomized position within a round.\n"
+            "file_mib = size of EACH input file; dataset_id identifies the six generated inputs.\n"
+            "The CSV also stores physical settings: compression, threads, entropy, processes."
+        ),
+        justify="left",
     ).pack(anchor="w", pady=5)
+    ttk.Label(
+        factor_tab,
+        text="Full CSV column names (unchanged): " + ", ".join(CSV_FIELDS),
+        justify="left", wraplength=1000,
+    ).pack(anchor="w", pady=(6, 0))
 
-    output = tk.Text(panel, height=10, state="disabled")
-    output.pack(fill="both", expand=True)
+    # -- Input integrity tab: full file-name + SHA information, separately.
+    inputs_tab = ttk.Frame(notebook, padding=8)
+    notebook.add(inputs_tab, text="Input files / SHA-256")
+    ttk.Label(
+        inputs_tab,
+        text=(
+            "Six input files (3 low-entropy + 3 high-entropy). "
+            "MATCH compares actual contents with the LOCAL manifest.\n"
+            "Compare these SHA-256 values against your teammates' files or an external reference "
+            "to establish cross-machine identity."
+        ),
+        justify="left",
+        wraplength=980,
+    ).pack(anchor="w", pady=(0, 5))
+    ttk.Label(inputs_tab, textvariable=dataset_id_variable).pack(anchor="w", pady=(0, 5))
+
+    input_cols = ("file", "size", "entropy", "expected", "actual", "status")
+    inputs_grid = ttk.Frame(inputs_tab)
+    inputs_grid.pack(fill="both", expand=True)
+    inputs_grid.rowconfigure(0, weight=1)
+    inputs_grid.columnconfigure(0, weight=1)
+    input_tree = ttk.Treeview(inputs_grid, columns=input_cols, show="headings", height=8)
+    input_spec = (
+        ("file", "File name", 120),
+        ("size", "Size", 75),
+        ("entropy", "Shannon H (bits/byte)", 160),
+        ("expected", "Expected SHA-256 (local manifest)", 495),
+        ("actual", "Measured SHA-256", 495),
+        ("status", "Status", 90),
+    )
+    for key, heading, width in input_spec:
+        input_tree.heading(key, text=heading)
+        input_tree.column(key, width=width, stretch=False, anchor="w")
+    input_tree.grid(row=0, column=0, sticky="nsew")
+    input_ybar = ttk.Scrollbar(inputs_grid, orient="vertical", command=input_tree.yview)
+    input_ybar.grid(row=0, column=1, sticky="ns")
+    xbar = ttk.Scrollbar(inputs_grid, orient="horizontal", command=input_tree.xview)
+    xbar.grid(row=1, column=0, sticky="ew")
+    input_tree.configure(yscrollcommand=input_ybar.set, xscrollcommand=xbar.set)
+
+    # -- Live measurements tab: physical settings and elapsed time, as columns.
+    data_tab = ttk.Frame(notebook, padding=8)
+    notebook.add(data_tab, text="Live measurements / labeled columns")
+    ttk.Label(
+        data_tab,
+        text="Each row represents ONE randomized treatment of three input files. "
+             "The CSV is saved after each completed treatment.",
+    ).pack(anchor="w", pady=(0, 5))
+    measure_cols = ("round", "order", "A", "B", "C", "D", "Y", "source")
+    measure_grid = ttk.Frame(data_tab)
+    measure_grid.pack(fill="both", expand=True)
+    measure_grid.rowconfigure(0, weight=1)
+    measure_grid.columnconfigure(0, weight=1)
+    measure_tree = ttk.Treeview(measure_grid, columns=measure_cols, show="headings")
+    measure_spec = (
+        ("round", "Round", 60),
+        ("order", "Order", 65),
+        ("A", "A: compression level", 155),
+        ("B", "B: 7-Zip threads", 140),
+        ("C", "C: entropy", 145),
+        ("D", "D: processes", 140),
+        ("Y", "Y: seconds", 130),
+        ("source", "Row", 90),
+    )
+    for key, heading, width in measure_spec:
+        measure_tree.heading(key, text=heading)
+        measure_tree.column(key, width=width, minwidth=60, anchor="w", stretch=True)
+    measure_tree.grid(row=0, column=0, sticky="nsew")
+    ybar = ttk.Scrollbar(measure_grid, orient="vertical", command=measure_tree.yview)
+    ybar.grid(row=0, column=1, sticky="ns")
+    measure_tree.configure(yscrollcommand=ybar.set)
+
+    # -- Console tab: preserves detailed CLI-style diagnostics and errors.
+    log_tab = ttk.Frame(notebook, padding=8)
+    notebook.add(log_tab, text="Detailed log")
+    log_tab.columnconfigure(0, weight=1)
+    log_tab.rowconfigure(0, weight=1)
+    output = tk.Text(log_tab, height=12, wrap="word", state="disabled")
+    output.grid(row=0, column=0, sticky="nsew")
+    console_scroll = ttk.Scrollbar(log_tab, orient="vertical", command=output.yview)
+    console_scroll.grid(row=0, column=1, sticky="ns")
+    output.configure(yscrollcommand=console_scroll.set)
+
+    def clear_tree(tree) -> None:
+        for item in tree.get_children():
+            tree.delete(item)
 
     def start_experiment() -> None:
-        """Validate the form and start the experiment without freezing GUI."""
         try:
-            file_size_mib = int(size_variable.get())
+            file_size_mib = int(size_variable.get().strip())
+            if not 1 <= file_size_mib <= 4096:
+                raise ValueError
         except ValueError:
-            messagebox.showerror("Invalid size", "Enter an integer")
+            messagebox.showerror("Invalid size", "Enter a whole number from 1 to 4096 MiB.")
             return
 
         accepted = messagebox.askyesno(
-            "Confirm",
+            "Confirm experiment",
             "Keep the computer plugged in, close other applications, "
-            "and do not use it during the experiment. Continue?",
+            "and avoid using it during timing measurements. Continue?",
         )
         if not accepted:
             return
 
         settings = (
-            machine_variable.get(),
-            file_size_mib,
-            phase_variable.get(),
-            exe_variable.get() or None,
+            machine_variable.get(), file_size_mib,
+            phase_variable.get(), exe_variable.get().strip() or None,
         )
+        clear_tree(input_tree)
+        clear_tree(measure_tree)
+        dataset_id_variable.set("Dataset ID: preparing / verifying...")
+        output.config(state="normal")
+        output.delete("1.0", "end")
+        output.config(state="disabled")
+        notebook.select(data_tab)
+        status_variable.set("Experiment running; dataset verification first...")
         start_button.config(state="disabled")
+        for control in (machine_combo, phase_combo, size_entry, exe_entry, browse_button):
+            control.config(state="disabled")
 
         def worker() -> None:
-            """Run in a background THREAD, not a background service."""
             try:
-                run(*settings, log=lambda message: messages.put(("log", message)))
+                path = run(
+                    *settings,
+                    log=lambda msg: messages.put(("log", msg)),
+                    on_dataset=lambda info: messages.put(("dataset", info)),
+                    on_measurement=lambda row, existing: messages.put(
+                        ("measurement", (row, existing))
+                    ),
+                )
+                messages.put(("success", str(path)))
             except Exception as error:
-                messages.put(("log", f"ERROR: {error}"))
+                messages.put(("error", str(error)))
             finally:
                 messages.put(("done", ""))
 
         threading.Thread(target=worker, daemon=False).start()
 
+    footer = ttk.Frame(panel)
+    footer.pack(fill="x", pady=(2, 0))
     start_button = ttk.Button(
-        panel,
-        text="Start / Resume experiment",
-        command=start_experiment,
+        footer, text="Start / Resume experiment", command=start_experiment,
     )
-    start_button.pack(pady=8)
+    start_button.pack(side="left", padx=(0, 15))
+    ttk.Label(footer, textvariable=status_variable).pack(side="left", fill="x", expand=True)
 
     def update_output() -> None:
-        """Move queued log messages into the Tkinter output area."""
-        while not messages.empty():
-            message_type, message_text = messages.get()
+        while True:
+            try:
+                message_type, value = messages.get_nowait()
+            except queue.Empty:
+                break
 
-            output.config(state="normal")
-            output.insert("end", message_text + "\n")
-            output.see("end")
-            output.config(state="disabled")
+            if message_type == "log":
+                output.config(state="normal")
+                output.insert("end", str(value) + "\n")
+                output.see("end")
+                output.config(state="disabled")
+                if str(value).startswith("Verified dataset ID"):
+                    dataset_id_variable.set("Dataset ID: " + str(value).split(": ", 1)[-1])
 
-            if message_type == "done":
+            elif message_type == "dataset":
+                record = value
+                input_tree.insert("", "end", values=(
+                    record["filename"],
+                    f"{record['bytes'] / BYTES_PER_MIB:g} MiB",
+                    f"{record['entropy']:.6f} (target {record['entropy_target']:.0f})",
+                    record["expected_sha256"],
+                    record["sha256"],
+                    record["status"],
+                ))
+
+            elif message_type == "measurement":
+                row, existing = value
+                levels = tuple(int(row[f]) for f in "ABCD")
+                measure_tree.insert("", "end", values=(
+                    row["round"], row["order"],
+                    f"{levels[0]:+d} → {row['compression']}",
+                    f"{levels[1]:+d} → {row['threads']}",
+                    f"{levels[2]:+d} → {row['entropy']}",
+                    f"{levels[3]:+d} → {row['processes']}",
+                    f"{float(row['seconds']):.4f}",
+                    "existing" if existing else "new",
+                ))
+                children = measure_tree.get_children()
+                if children:
+                    measure_tree.see(children[-1])
+                status_variable.set(f"Measurements displayed: {len(children)}")
+
+            elif message_type == "success":
+                status_variable.set(f"Finished. CSV: {value}")
+
+            elif message_type == "error":
+                status_variable.set(f"ERROR: {value}")
+                notebook.select(log_tab)
+                messagebox.showerror("Experiment failed", value)
+
+            elif message_type == "done":
                 start_button.config(state="normal")
+                for control, enabled_state in (
+                    (machine_combo, "readonly"), (phase_combo, "readonly"),
+                    (size_entry, "normal"), (exe_entry, "normal"),
+                    (browse_button, "normal"),
+                ):
+                    control.config(state=enabled_state)
 
-        window.after(150, update_output)  # Check messages every 150 ms.
+        window.after(150, update_output)
 
     def on_close() -> None:
         if str(start_button.cget("state")) == "disabled":
-            messagebox.showinfo(
-                "Running", "Wait until the experiment finishes."
-            )
+            messagebox.showinfo("Running", "The experiment is still running. Wait until it finishes.")
             return
         window.destroy()
 
@@ -770,10 +1087,22 @@ def main() -> None:
     parser.add_argument(
         "--exe", help="Explicit path to the 7-Zip executable (optional)"
     )
+    parser.add_argument(
+        "--verify-only", action="store_true",
+        help="Prepare/verify the six files, print all SHA-256 hashes, and exit; no 7-Zip needed",
+    )
 
     args = parser.parse_args()
 
-    if args.cli:
+    if args.verify_only:
+        if not 1 <= args.size <= 4096:
+            parser.error("--size must be between 1 and 4096 MiB")
+        print_factor_legend()
+        print(f"Preparing/verifying the six {args.size} MiB input files...")
+        ds_dir = ROOT / "datasets" / f"{args.size}MiB"
+        dataset_id = prepare(args.size, ds_dir, report_file=print_input_record)
+        print(f"Verified dataset ID: {dataset_id}")
+    elif args.cli:
         run(args.machine, args.size, args.phase, args.exe)
     else:
         gui()
