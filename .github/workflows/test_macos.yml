@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PYTHON="$(brew --prefix python@3.12)/bin/python3.12"
+          PYTHON="$(cat "$PWD/.inin_deps/python_path")"
           ZIP="$PWD/.inin_deps/7zz"
           "$PYTHON" -m py_compile ININ6005_runner_commented.py
           "$PYTHON" -c 'import tkinter; print("Tkinter import OK")'
@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PYTHON="$(brew --prefix python@3.12)/bin/python3.12"
+          PYTHON="$(cat "$PWD/.inin_deps/python_path")"
           ZIP="$PWD/.inin_deps/7zz"
           "$PYTHON" -u ININ6005_runner_commented.py \
             --cli --machine TEST --size 1 --phase pilot --exe "$ZIP"
