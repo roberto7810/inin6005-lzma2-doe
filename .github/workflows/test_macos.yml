@@ -1,0 +1,63 @@
+name: Test macOS experiment setup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-install-and-smoke-test:
+    name: macOS setup (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Verify macOS dependencies (no GUI)
+        shell: bash
+        env:
+          ININ_SETUP_ONLY: '1'
+        run: bash ./start_macos.command
+
+      - name: Verify Python and 7-Zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON="$(brew --prefix python@3.12)/bin/python3.12"
+          ZIP="$PWD/.inin_deps/7zz"
+          "$PYTHON" -m py_compile ININ6005_runner_commented.py
+          "$PYTHON" -c 'import tkinter; print("Tkinter import OK")'
+          "$ZIP" i | grep -E '7-Zip.*26\.00'
+
+          mkdir -p "$RUNNER_TEMP/inin-smoke"
+          printf 'ININ 6005 macOS smoke test\n' > "$RUNNER_TEMP/inin-smoke/input.txt"
+          "$ZIP" a -t7z -m0=lzma2 "$RUNNER_TEMP/inin-smoke/test.7z" "$RUNNER_TEMP/inin-smoke/input.txt"
+          "$ZIP" t "$RUNNER_TEMP/inin-smoke/test.7z"
+
+      - name: Run 16-treatment CLI pilot at 1 MiB
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON="$(brew --prefix python@3.12)/bin/python3.12"
+          ZIP="$PWD/.inin_deps/7zz"
+          "$PYTHON" -u ININ6005_runner_commented.py \
+            --cli --machine TEST --size 1 --phase pilot --exe "$ZIP"
+
+          "$PYTHON" - <<'PY'
+          import csv
+          from pathlib import Path
+
+          path = Path('results/TEST_pilot_1MiB.csv')
+          with path.open(newline='') as file:
+              rows = list(csv.DictReader(file))
+          assert len(rows) == 16, f'Expected 16 treatments, found {len(rows)}'
+          combinations = {tuple(row[factor] for factor in 'ABCD') for row in rows}
+          assert len(combinations) == 16, f'Expected 16 factor combinations, found {len(combinations)}'
+          assert all(float(row['seconds']) > 0 for row in rows)
+          print('PASS: all 16 treatments have positive elapsed times and unique A–D settings')
+          PY
